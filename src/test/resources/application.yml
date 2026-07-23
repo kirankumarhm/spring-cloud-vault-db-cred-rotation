@@ -1,0 +1,15 @@
+# Test context: no Vault, in-memory H2. Vault disabled -> no SecretLeaseContainer,
+# so VaultConfiguration (@ConditionalOnBean) backs off and the context loads cleanly.
+spring:
+  cloud:
+    vault:
+      enabled: false
+  config:
+    import: ""
+  datasource:
+    url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1
+    username: sa
+    password: ""
+  jpa:
+    hibernate:
+      ddl-auto: create-drop

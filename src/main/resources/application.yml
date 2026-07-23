@@ -1,8 +1,35 @@
 spring:
+  application:
+    name: spring-boot-vault-demo
   main:
     banner-mode: 'off'
+
+  # Spring Boot 4 / Spring Cloud: Vault is loaded via config.import, not bootstrap.yml.
+  config:
+    import: vault://
+
+  cloud:
+    vault:
+      scheme: http
+      uri: ${VAULT_ADDR:http://localhost:8200}
+      authentication: TOKEN
+      # Token comes from the environment -- NEVER commit it:
+      #   export VAULT_TOKEN=...
+      token: ${VAULT_TOKEN:}
+      fail-fast: true
+      config:
+        lifecycle:
+          enabled: true
+          min-renewal: 5s
+          expiry-threshold: 1m
+      database:
+        enabled: true
+        role: myrole
+        backend: database
+
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://127.0.0.1:5432/postgres}
 
 logging:
   level:
     root: INFO
-

@@ -3,20 +3,22 @@ package com.example.springbootvaultdemo;
 import com.zaxxer.hikari.HikariDataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.vault.core.lease.SecretLeaseContainer;
 import org.springframework.vault.core.lease.event.SecretLeaseCreatedEvent;
 import org.springframework.vault.core.lease.event.SecretLeaseExpiredEvent;
 
-import javax.annotation.PostConstruct;
 import java.util.Map;
 
 import static org.springframework.vault.core.lease.domain.RequestedSecret.Mode.RENEW;
 import static org.springframework.vault.core.lease.domain.RequestedSecret.Mode.ROTATE;
 
 @Configuration
+@ConditionalOnBean(SecretLeaseContainer.class)
 public class VaultConfiguration {
 
     private final Logger logger = LoggerFactory.getLogger(this.getClass());

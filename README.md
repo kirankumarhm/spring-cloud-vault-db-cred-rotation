@@ -1,75 +1,130 @@
-## Spring Boot Vault Demo
+# spring-cloud-vault-db-cred-rotation (part 1)
 
-### Install Postgres
-Follow instructions 
-For Ubuntu - https://www.postgresql.org/download/linux/ubuntu/
-For Windows - https://www.postgresqltutorial.com/install-postgresql/
+A minimal Spring Boot **4** (Java **21**) demo of **HashiCorp Vault dynamic
+database credentials** with **live rotation on the HikariCP pool**. This is the
+core rotation mechanism; [part 2](https://github.com/kirankumarhm/spring-cloud-vault-db-cred-rotation-part-2)
+adds a JPA entity + REST controller on top.
 
-- Find your pg_hba.conf, usually located under C:\Program Files\PostgreSQL\9.1\data\pg_hba.conf
-- If necessary, set the permissions on it so that you can modify it. Your user account might not be able to do so until you use the security tab in the properties dialog to give yourself that right by using an admin override.
-- Alternately, find notepad or notepad++ in your start menu, right click, choose "Run as administrator", then use File->Open to open pg_hba.conf that way.
-- Edit it to set the "host" line for user "postgres" on host "127.0.0.1/32" to "trust". You can add the line if it isn't there; just insert host all postgres 127.0.0.1/32 trust before any other lines. (You can ignore comments, lines beginning with #).
-- Restart the PostgreSQL service from the Services control panel (start->run->services.msc)
+> **Rotation technique:** on lease expiry the app flips the Vault lease from
+> `RENEW` to `ROTATE`, receives a fresh credential, and hot-swaps it onto the live
+> pool via the Hikari MXBeans (`setUsername`/`setPassword`) followed by
+> `softEvictConnections()` -- no Spring context refresh, no restart.
 
-![image](https://github.com/kirankumarhm/spring-cloud-vault-db-cred-rotation/assets/6735087/48c7d468-d8ac-481e-a7f3-e203b374ff0b)
+## Architecture
 
+```mermaid
+graph TB
+    subgraph App["Spring Boot 4 app (:8080)"]
+        direction TB
+        VC["VaultConfiguration<br/>lease listener + MXBean rotation"]
+        Hikari["HikariCP DataSource"]
+        VC -. "hot-swap user/password + softEvict" .-> Hikari
+    end
 
-### Setup admin user in Postgres
-```
-postgres=# create user admin password 'admin123';
-CREATE ROLE
-postgres=# ALTER USER admin WITH SUPERUSER;
-ALTER ROLE
-postgres=# ALTER ROLE admin WITH LOGIN;
-ALTER ROLE
-postgres=# \q
-```
+    subgraph Vault["HashiCorp Vault (:8200)"]
+        direction TB
+        Auth["Token auth"]
+        DBE["Database secrets engine<br/>role: myrole"]
+    end
 
-### Install Hashicorp Vault
-```
-helm repo add hashicorp https://helm.releases.hashicorp.com
-helm install vault hashicorp/vault --set server.dev.enabled=true
-```
+    PG[("PostgreSQL<br/>db: postgres")]
 
-#### Error on Windows
-Get "https://127.0.0.1:8200/v1/sys/seal-status": http: server gave HTTP response to HTTPS client
+    App -->|"1 - token login"| Auth
+    App -->|"2 - read database/creds/myrole"| DBE
+    DBE -->|"3 - CREATE ROLE (short-lived user)"| PG
+    Hikari -->|"4 - JDBC with dynamic creds"| PG
 
-#### Solution
-Open Git Bash on Windows machine (if you have installed vault on windows), otherwise these commands will not work!!!
-
-### Vault init and unseal
-```
-vault operator init
-vault operator unseal <<keys 1>>
-vault operator unseal <<keys 2>>
-vault operator unseal <<keys 3>>
+    classDef vault fill:#000,stroke:#ffd814,color:#fff
+    classDef app fill:#6db33f,stroke:#2b6b2b,color:#fff
+    classDef db fill:#336791,stroke:#1b3a54,color:#fff
+    class Vault,Auth,DBE vault
+    class App,VC,Hikari app
+    class PG db
 ```
 
-```
-export VAULT_ADDR='http://localhost:8200'
-export VAULT_TOKEN=hvs.OoYTWLHCJDAfEortz7ZroWS2
+## Rotation sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App
+    participant Vault
+    participant PG as PostgreSQL
+    participant Pool as HikariCP
+
+    rect rgb(238,246,238)
+    note over App,PG: Startup
+    App->>Vault: login (token)
+    App->>Vault: read database/creds/myrole
+    Vault->>PG: CREATE ROLE (short-lived user A)
+    Vault-->>App: username/password (lease, mode=RENEW)
+    App->>Pool: initialise pool with user A
+    end
+
+    rect rgb(246,240,232)
+    note over App,PG: Lease expiry - rotation
+    Vault-->>App: SecretLeaseExpiredEvent (mode=RENEW)
+    App->>Vault: requestRotatingSecret()
+    Vault->>PG: CREATE ROLE (short-lived user B)
+    Vault-->>App: SecretLeaseCreatedEvent (mode=ROTATE) + new creds
+    App->>Pool: setUsername/setPassword (MXBean) + softEvictConnections()
+    Pool->>PG: new connections authenticate as user B
+    end
 ```
 
+## Prerequisites
 
-### Enable the database secrets engine
-```
+| Tool | Version |
+|------|---------|
+| JDK | 21 |
+| Maven | 3.9+ (or `./mvnw`) |
+| PostgreSQL | running on `localhost:5432` (db `postgres`) |
+| Vault | running & unsealed on `localhost:8200` |
+
+## Configure Vault (one time)
+
+```bash
+export VAULT_ADDR=http://127.0.0.1:8200
+export VAULT_TOKEN=<admin-token>
+
 vault secrets enable database
+vault write database/config/postgres \
+  plugin_name=postgresql-database-plugin \
+  allowed_roles="myrole" \
+  connection_url="postgresql://{{username}}:{{password}}@localhost:5432/postgres?sslmode=disable" \
+  username="postgres" password="postgres"
+
+vault write database/roles/myrole \
+  db_name=postgres \
+  creation_statements="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}';" \
+  default_ttl="1m" max_ttl="2m"   # short TTLs so you can watch rotation
 ```
 
-### Configure PostgreSQL secrets engine
-```
-vault write database/config/postgresql \
-     plugin_name=postgresql-database-plugin \
-     connection_url="postgresql://{{username}}:{{password}}@host.docker.internal:5432/postgres?sslmode=disable" \
-     allowed_roles="*" \
-     username="admin" \
-     password="admin123"
+## Run
+
+The Vault token is read from the environment -- **never commit it**.
+
+```bash
+export VAULT_ADDR=http://127.0.0.1:8200
+export VAULT_TOKEN=<token>
+./mvnw spring-boot:run
 ```
 
-### Verify the configuration
+The app has no REST endpoint -- it demonstrates the rotation mechanism. Watch the
+logs: a different Vault-issued username appears each time the lease hits `max_ttl`.
+
+```bash
+grep -iE 'New username|Soft evicting|Replace RENEW' <app-logs>
 ```
-vault write database/roles/myrole db_name=postgresql \
-     creation_statements="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}'; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO \"{{name}}\"; GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO \"{{name}}\";" \
-     default_ttl="30s" \
-     max_ttl="1m"
-```
+
+## Notes
+
+- **Auth:** token-based (demo). For production prefer AppRole, Kubernetes, or
+  cloud IAM auth.
+- **Security:** the token is sourced from `VAULT_TOKEN`; nothing secret is stored
+  in the repo. (An earlier revision committed a token -- it has been removed and
+  should be treated as compromised and rotated.)
+- **Modernization changes:** Boot 2.5 -> 4.0, Java 11 -> 21, Spring Cloud 2020.0
+  -> 2025.1, `javax.*` -> `jakarta.*`, `bootstrap.yml` ->
+  `spring.config.import=vault://`, committed token removed, and
+  `VaultConfiguration` made `@ConditionalOnBean` so tests run without Vault.
